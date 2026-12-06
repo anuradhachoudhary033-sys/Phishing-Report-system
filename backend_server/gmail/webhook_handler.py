@@ -16,6 +16,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from config import GMAIL_SCOPES
+from gmail.inbox_routes import _clean_snippet, _format_internal_date, _parse_mime
 from gmail.user_store import (
     get_user,
     update_creds,
@@ -221,60 +222,20 @@ async def _process_single_message(service, email_address: str, msg_id: str):
         logger.debug("Skipping outbound/draft msg %s (labels=%s)", msg_id, label_ids)
         return
     raw_bytes = base64.urlsafe_b64decode(raw_msg["raw"])
-
-    # Parse RFC 5322 into a structured EmailMessage
-    parsed: EmailMessage = email_lib.message_from_bytes(
-        raw_bytes, policy=policy.default
-    )
-
-    # Extract fields
-    sender_full = parsed.get("From", "")
-    sender_email = _extract_email_from_header(sender_full)
-    sender_display = _extract_display_name(sender_full)
-    subject = parsed.get("Subject", "")
-    reply_to = parsed.get("Reply-To", "")
-    message_id_header = parsed.get("Message-ID", msg_id)
-
-    # Extract body (prefer plain text, fall back to HTML)
-    body_text = ""
-    body_html = ""
-    attachment_names = []
-
-    if parsed.is_multipart():
-        for part in parsed.walk():
-            content_type = part.get_content_type()
-            disposition = str(part.get("Content-Disposition", ""))
-
-            if "attachment" in disposition:
-                filename = part.get_filename()
-                if filename:
-                    attachment_names.append(filename)
-                continue
-
-            if content_type == "text/plain" and not body_text:
-                payload = part.get_content()
-                if isinstance(payload, str):
-                    body_text = payload
-            elif content_type == "text/html" and not body_html:
-                payload = part.get_content()
-                if isinstance(payload, str):
-                    body_html = payload
-    else:
-        content_type = parsed.get_content_type()
-        payload = parsed.get_content()
-        if isinstance(payload, str):
-            if content_type == "text/html":
-                body_html = payload
-            else:
-                body_text = payload
+    parsed = _parse_mime(raw_bytes)
+    sender_email = parsed["sender_email"]
+    sender_display = parsed["sender_display_name"]
+    subject = parsed["subject"]
+    body_text = parsed["body_text"]
+    body_html = parsed["body_html"]
+    attachment_names = parsed["attachment_names"]
+    message_id_header = parsed["message_id"] or msg_id
+    internal_date_ms = int(raw_msg.get("internalDate") or 0)
+    date_str = (parsed.get("date") or "").strip() or _format_internal_date(internal_date_ms)
+    snippet_clean = _clean_snippet(body_text, body_html)
 
     # Build headers dict for the analyzer
-    headers = {}
-    if reply_to:
-        headers["reply-to"] = reply_to
-    auth_results = parsed.get_all("Authentication-Results") or []
-    if auth_results:
-        headers["authentication-results"] = " ; ".join(str(h) for h in auth_results)
+    headers = dict(parsed["headers"])
     if "SPAM" in label_ids:
         headers["x-soar-folder"] = "SPAM"
 
@@ -311,7 +272,7 @@ async def _process_single_message(service, email_address: str, msg_id: str):
                 if domain:
                     await record_incident(domain, "gmail-webhook", user_email=norm_user)
 
-    if result.verdict == "phishing":
+    if result.verdict == "phishing" or (result.verdict == "suspicious" and result.confidence >= 0.70):
         await record_quarantined_email(
             user_email=norm_user,
             msg_id=msg_id,
@@ -320,6 +281,9 @@ async def _process_single_message(service, email_address: str, msg_id: str):
             verdict=result.verdict,
             confidence=round(result.confidence, 4),
             threat_count=len(result.threats),
+            sender_display=sender_display,
+            snippet=snippet_clean,
+            date=date_str,
         )
 
     # Route live alert strictly to WebSocket clients registered for this user_email

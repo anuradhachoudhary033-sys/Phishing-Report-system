@@ -25,6 +25,7 @@ import json
 import logging
 import email as email_lib
 from email import policy
+from email.header import decode_header, make_header
 from email.message import EmailMessage
 from datetime import datetime, timezone
 from typing import Optional
@@ -41,8 +42,10 @@ from googleapiclient.errors import HttpError
 from campaign_db import (
     delete_quarantined_email,
     get_quarantined_emails,
+    get_restored_msg_ids,
     record_incident,
     record_quarantined_email,
+    restore_quarantined_email,
 )
 from config import GMAIL_PUBSUB_TOPIC, GMAIL_SCOPES
 from gmail.user_store import get_user, update_creds, upsert_user
@@ -97,64 +100,127 @@ def _extract_display_name(from_header: str) -> str:
     return ""
 
 
+def _safe_decode_header(raw_val) -> str:
+    """Decode RFC-2047 encoded email headers without raising on malformed charsets."""
+    if raw_val is None:
+        return ""
+    raw_str = str(raw_val).strip()
+    if not raw_str:
+        return ""
+    try:
+        return str(make_header(decode_header(raw_str))).strip()
+    except Exception:
+        try:
+            parts = []
+            for chunk, enc in decode_header(raw_str):
+                if isinstance(chunk, bytes):
+                    parts.append(chunk.decode(enc or "utf-8", errors="replace"))
+                else:
+                    parts.append(str(chunk))
+            return "".join(parts).strip()
+        except Exception:
+            return raw_str
+
+
+def _safe_decode_part(part) -> str:
+    """Safely extract text/html string from a MIME part across broken encodings."""
+    try:
+        payload = part.get_content()
+        if isinstance(payload, str):
+            return payload
+    except Exception:
+        pass
+
+    try:
+        raw_payload = part.get_payload(decode=True)
+        if isinstance(raw_payload, bytes):
+            declared = part.get_content_charset()
+            for enc in [declared, "utf-8", "cp1252", "latin-1"]:
+                if not enc:
+                    continue
+                try:
+                    return raw_payload.decode(enc, errors="replace")
+                except (LookupError, UnicodeDecodeError):
+                    continue
+            return raw_payload.decode("utf-8", errors="replace")
+        elif isinstance(raw_payload, str):
+            return raw_payload
+    except Exception:
+        pass
+
+    raw_unparsed = part.get_payload()
+    return raw_unparsed if isinstance(raw_unparsed, str) else ""
+
+
+def _format_internal_date(internal_date_ms: int) -> str:
+    if internal_date_ms <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(internal_date_ms / 1000.0, tz=timezone.utc)
+        return dt.strftime("%a, %d %b %Y %H:%M:%S +0000")
+    except Exception:
+        return ""
+
+
 def _parse_mime(raw_bytes: bytes) -> dict:
     """Parse raw RFC-5322 bytes into a structured dict ready for analysis."""
-    parsed: EmailMessage = email_lib.message_from_bytes(
-        raw_bytes, policy=policy.default
-    )
+    try:
+        parsed = email_lib.message_from_bytes(raw_bytes, policy=policy.default)
+    except Exception:
+        parsed = email_lib.message_from_bytes(raw_bytes, policy=policy.compat32)
 
-    sender_full = parsed.get("From", "")
+    sender_full = _safe_decode_header(parsed.get("From", ""))
     body_text = ""
     body_html = ""
     attachment_names: list[str] = []
 
     if parsed.is_multipart():
         for part in parsed.walk():
+            if part.is_multipart():
+                continue
             ct = part.get_content_type()
-            disposition = str(part.get("Content-Disposition", ""))
+            disposition = str(part.get("Content-Disposition", "")).lower()
             if "attachment" in disposition:
                 fn = part.get_filename()
                 if fn:
-                    attachment_names.append(fn)
+                    attachment_names.append(_safe_decode_header(fn))
                 continue
             if ct == "text/plain" and not body_text:
-                payload = part.get_content()
-                if isinstance(payload, str):
-                    body_text = payload
+                body_text = _safe_decode_part(part)
             elif ct == "text/html" and not body_html:
-                payload = part.get_content()
-                if isinstance(payload, str):
-                    body_html = payload
+                body_html = _safe_decode_part(part)
     else:
         ct = parsed.get_content_type()
-        payload = parsed.get_content()
-        if isinstance(payload, str):
-            if ct == "text/html":
-                body_html = payload
-            else:
-                body_text = payload
+        decoded = _safe_decode_part(parsed)
+        if ct == "text/html":
+            body_html = decoded
+        else:
+            body_text = decoded
 
-    reply_to = parsed.get("Reply-To", "")
+    reply_to = _safe_decode_header(parsed.get("Reply-To", ""))
     headers = {}
     if reply_to:
         headers["reply-to"] = reply_to
     # SPF / DKIM / DMARC verdicts stamped by Gmail's MX — the analyzer uses
     # these to tell genuinely authenticated senders from spoofed ones.
-    auth_results = parsed.get_all("Authentication-Results") or []
+    try:
+        auth_results = parsed.get_all("Authentication-Results") or []
+    except Exception:
+        auth_results = []
     if auth_results:
         headers["authentication-results"] = " ; ".join(str(h) for h in auth_results)
-    to_header = parsed.get("To", "")
+    to_header = _safe_decode_header(parsed.get("To", ""))
 
     return {
         "sender_email": _extract_email_addr(sender_full),
         "sender_display_name": _extract_display_name(sender_full),
-        "subject": parsed.get("Subject", ""),
+        "subject": _safe_decode_header(parsed.get("Subject", "")),
         "body_text": body_text,
         "body_html": body_html,
         "attachment_names": attachment_names,
-        "message_id": parsed.get("Message-ID", ""),
-        "date": parsed.get("Date", ""),
-        "to": str(to_header),
+        "message_id": _safe_decode_header(parsed.get("Message-ID", "")),
+        "date": _safe_decode_header(parsed.get("Date", "")),
+        "to": to_header,
         "headers": headers,
     }
 
@@ -235,8 +301,30 @@ async def _get_service(email: Optional[str], force_refresh: bool = False):
     return build("gmail", "v1", credentials=creds)
 
 
-# In-memory scan cache strictly isolated per user: (user_email, msg_id) -> dict
+# In-memory scan & detail caches strictly isolated per user: (user_email, msg_id) -> dict
 _INBOX_SCAN_CACHE: dict[tuple[str, str], dict] = {}
+_DETAIL_CACHE: dict[tuple[str, str], dict] = {}
+_USER_SYNC_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_user_lock(norm_email: str) -> asyncio.Lock:
+    lock = _USER_SYNC_LOCKS.get(norm_email)
+    if lock is None:
+        lock = asyncio.Lock()
+        _USER_SYNC_LOCKS[norm_email] = lock
+    return lock
+
+
+def _is_rate_limit_error(err: HttpError) -> bool:
+    msg = str(err).lower()
+    status = err.resp.status if err.resp is not None else 0
+    return (
+        status == 429
+        or "ratelimitexceeded" in msg
+        or "userratelimitexceeded" in msg
+        or "quota" in msg
+    )
+
 
 # In-memory simulated email stores (populated via /api/v1/simulate/email)
 _SIMULATED_EMAILS: list[dict] = []
@@ -247,15 +335,17 @@ _SIMULATED_EMAIL_DETAILS: dict[str, dict] = {}
 @router.get("/inbox")
 async def list_inbox(
     email: Optional[str] = Query(None, description="The authenticated Gmail address"),
-    max_results: int = Query(25, ge=1, le=100),
+    max_results: int = Query(50, ge=1, le=100),
     page_token: Optional[str] = Query(None),
     label: str = Query("INBOX", description="Gmail label: INBOX, SENT, or SPAM"),
+    include_quarantined: bool = Query(False),
 ):
     """
     Return a paginated list of INBOX, SENT, or SPAM messages scoped to the signed-in user.
     """
     service = await _get_service(email)
     norm_email = (email or "").strip().lower()
+    restored_ids = await get_restored_msg_ids(norm_email)
 
     target_label = label.strip().upper()
     list_kwargs: dict = {
@@ -266,99 +356,190 @@ async def list_inbox(
     if page_token:
         list_kwargs["pageToken"] = page_token
 
-    try:
-        list_resp = service.users().messages().list(**list_kwargs).execute()
-    except HttpError as e:
-        if "ratelimitexceeded" in str(e).lower() or "quota" in str(e).lower():
-            logger.warning("Gmail list rate limit hit for %s, waiting 2.0s...", email)
-            await asyncio.sleep(2.0)
+    async with _get_user_lock(norm_email):
+        list_resp = None
+        backoff_delays = [2.5, 5.0]
+        for attempt in range(3):
             try:
-                list_resp = service.users().messages().list(**list_kwargs).execute()
-            except HttpError as e_quota:
-                logger.error("Gmail list retry error for %s: %s", email, e_quota)
-                raise HTTPException(status_code=429, detail="Gmail rate limit exceeded. Please wait a moment.")
-        elif e.resp is not None and e.resp.status == 401:
-            logger.info("Got 401 from Gmail list for %s, refreshing token and retrying...", norm_email)
-            service = await _get_service(norm_email, force_refresh=True)
-            try:
-                list_resp = service.users().messages().list(**list_kwargs).execute()
-            except HttpError as e2:
-                logger.error("Gmail list retry error for %s (%s): %s", norm_email, target_label, e2)
-                if e2.resp is not None and e2.resp.status == 401:
-                    raise HTTPException(status_code=401, detail="reauth_required")
-                raise HTTPException(status_code=502, detail=f"Gmail API error: {e2}")
-        else:
-            logger.error("Gmail list error for %s (%s): %s", norm_email, target_label, e)
-            status = e.resp.status if e.resp is not None else 502
-            raise HTTPException(status_code=status if 400 <= status < 500 else 502, detail=f"Gmail API error: {e}")
-
-    messages_meta = list_resp.get("messages", [])
-    next_page = list_resp.get("nextPageToken")
-
-    needed_meta = [m for m in messages_meta if (norm_email, m["id"]) not in _INBOX_SCAN_CACHE]
-
-    if needed_meta:
-        raw_map = {}
-        def _batch_cb(req_id, resp, ex):
-            if ex:
-                logger.warning("Batch get failed for %s: %s", req_id, ex)
-            else:
-                raw_map[req_id] = resp
-
-        loop = asyncio.get_running_loop()
-        chunk_size = 8
-        for i in range(0, len(needed_meta), chunk_size):
-            chunk = needed_meta[i : i + chunk_size]
-            batch = service.new_batch_http_request(callback=_batch_cb)
-            for m in chunk:
-                batch.add(
-                    service.users().messages().get(userId="me", id=m["id"], format="raw"),
-                    request_id=m["id"]
+                list_resp = await asyncio.to_thread(
+                    lambda: service.users().messages().list(**list_kwargs).execute()
                 )
-            await loop.run_in_executor(None, batch.execute)
+                break
+            except HttpError as e:
+                if _is_rate_limit_error(e):
+                    if attempt < len(backoff_delays):
+                        wait_s = backoff_delays[attempt]
+                        logger.warning(
+                            "Gmail list rate limit hit for %s (%s), waiting %.1fs (attempt %d/3)...",
+                            norm_email, target_label, wait_s, attempt + 1,
+                        )
+                        await asyncio.sleep(wait_s)
+                        continue
+                    logger.error("Gmail list rate limit persisted for %s (%s): %s", norm_email, target_label, e)
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Gmail rate limit exceeded. Please wait a moment.",
+                    )
+                if e.resp is not None and e.resp.status == 401:
+                    logger.info("Got 401 from Gmail list for %s, refreshing token and retrying...", norm_email)
+                    service = await _get_service(norm_email, force_refresh=True)
+                    try:
+                        list_resp = await asyncio.to_thread(
+                            lambda: service.users().messages().list(**list_kwargs).execute()
+                        )
+                        break
+                    except HttpError as e2:
+                        logger.error("Gmail list retry error for %s (%s): %s", norm_email, target_label, e2)
+                        if e2.resp is not None and e2.resp.status == 401:
+                            raise HTTPException(status_code=401, detail="reauth_required")
+                        if _is_rate_limit_error(e2):
+                            raise HTTPException(
+                                status_code=429,
+                                detail="Gmail rate limit exceeded. Please wait a moment.",
+                            )
+                        raise HTTPException(status_code=502, detail=f"Gmail API error: {e2}")
+                logger.error("Gmail list error for %s (%s): %s", norm_email, target_label, e)
+                status = e.resp.status if e.resp is not None else 502
+                raise HTTPException(status_code=status if 400 <= status < 500 else 502, detail=f"Gmail API error: {e}")
+
+        messages_meta = (list_resp or {}).get("messages", [])
+        next_page = (list_resp or {}).get("nextPageToken")
+
+        needed_meta = [m for m in messages_meta if (norm_email, m["id"]) not in _INBOX_SCAN_CACHE]
+
+        if needed_meta:
+            raw_map: dict[str, dict] = {}
+            failed_ids: list[str] = []
+
+            def _batch_cb(req_id, resp, ex):
+                if ex:
+                    logger.warning("Batch get failed for %s: %s", req_id, ex)
+                    failed_ids.append(req_id)
+                elif resp:
+                    raw_map[req_id] = resp
+
+            loop = asyncio.get_running_loop()
+            chunk_size = 8
+            for i in range(0, len(needed_meta), chunk_size):
+                chunk = needed_meta[i : i + chunk_size]
+                batch = service.new_batch_http_request(callback=_batch_cb)
+                for m in chunk:
+                    batch.add(
+                        service.users().messages().get(userId="me", id=m["id"], format="raw"),
+                        request_id=m["id"],
+                    )
+                await loop.run_in_executor(None, batch.execute)
+                if i + chunk_size < len(needed_meta):
+                    await asyncio.sleep(0.35)
+
+            if failed_ids:
+                retry_ids = list(dict.fromkeys(failed_ids))
+                failed_ids.clear()
+                await asyncio.sleep(2.0)
+                retry_chunk_size = 5
+                for i in range(0, len(retry_ids), retry_chunk_size):
+                    chunk = retry_ids[i : i + retry_chunk_size]
+                    batch = service.new_batch_http_request(callback=_batch_cb)
+                    for mid in chunk:
+                        batch.add(
+                            service.users().messages().get(userId="me", id=mid, format="raw"),
+                            request_id=mid,
+                        )
+                    await loop.run_in_executor(None, batch.execute)
+                    if i + retry_chunk_size < len(retry_ids):
+                        await asyncio.sleep(0.4)
+
+            still_missing = [m for m in needed_meta if m["id"] not in raw_map]
+            meta_map: dict[str, dict] = {}
+            if still_missing:
+                def _meta_cb(req_id, resp, ex):
+                    if ex:
+                        logger.warning("Metadata fallback get failed for %s: %s", req_id, ex)
+                    elif resp:
+                        meta_map[req_id] = resp
+
+                meta_chunk_size = 5
+                for i in range(0, len(still_missing), meta_chunk_size):
+                    chunk = still_missing[i : i + meta_chunk_size]
+                    batch = service.new_batch_http_request(callback=_meta_cb)
+                    for m in chunk:
+                        batch.add(
+                            service.users().messages().get(
+                                userId="me",
+                                id=m["id"],
+                                format="metadata",
+                                metadataHeaders=["From", "To", "Subject", "Date", "Message-ID"],
+                            ),
+                            request_id=m["id"],
+                        )
+                    await loop.run_in_executor(None, batch.execute)
+                    if i + meta_chunk_size < len(still_missing):
+                        await asyncio.sleep(0.35)
 
         for m in needed_meta:
             msg_id = m["id"]
             raw_msg = raw_map.get(msg_id)
-            if not raw_msg:
-                continue
-            try:
-                raw_bytes = base64.urlsafe_b64decode(raw_msg["raw"])
-                parsed = _parse_mime(raw_bytes)
+            if raw_msg:
+                try:
+                    raw_bytes = base64.urlsafe_b64decode(raw_msg["raw"])
+                    parsed = _parse_mime(raw_bytes)
+                    labels = raw_msg.get("labelIds", [])
+                    internal_date_ms = int(raw_msg.get("internalDate") or 0)
+                    gmail_snippet = html.unescape(raw_msg.get("snippet", "") or "").strip()
 
-                if target_label == "SENT":
-                    verdict = "safe"
-                    confidence = 1.0
-                    threat_count = 0
-                    urls_extracted = 0
-                else:
-                    scan_headers = dict(parsed["headers"])
-                    scan_headers["x-soar-folder"] = target_label
-                    scan_payload = EmailScanPayload(
-                        sender_email=parsed["sender_email"],
-                        sender_display_name=parsed["sender_display_name"],
-                        subject=parsed["subject"],
-                        body_text=parsed["body_text"],
-                        body_html=parsed["body_html"],
-                        urls=[],
-                        headers=scan_headers,
-                        attachment_names=parsed["attachment_names"],
-                        message_id=parsed["message_id"],
+                    if target_label == "SENT":
+                        verdict = "safe"
+                        confidence = 1.0
+                        threat_count = 0
+                        urls_extracted = 0
+                        threats_list: list[dict] = []
+                        url_scores_map: dict = {}
+                        scanned_at = datetime.now(timezone.utc).isoformat()
+                    else:
+                        scan_headers = dict(parsed["headers"])
+                        scan_headers["x-soar-folder"] = target_label
+                        scan_payload = EmailScanPayload(
+                            sender_email=parsed["sender_email"],
+                            sender_display_name=parsed["sender_display_name"],
+                            subject=parsed["subject"],
+                            body_text=parsed["body_text"],
+                            body_html=parsed["body_html"],
+                            urls=[],
+                            headers=scan_headers,
+                            attachment_names=parsed["attachment_names"],
+                            message_id=parsed["message_id"],
+                        )
+                        result = await analyze_email(scan_payload)
+                        verdict = result.verdict
+                        confidence = round(result.confidence, 4)
+                        threat_count = len(result.threats)
+                        urls_extracted = result.urls_extracted
+                        threats_list = [t.model_dump() for t in result.threats]
+                        url_scores_map = result.url_scores
+                        scanned_at = result.scanned_at.isoformat()
+
+                    snippet_clean = _clean_snippet(
+                        parsed.get("body_text", ""),
+                        parsed.get("body_html", ""),
+                    ) or _clean_snippet(gmail_snippet, "")
+                    date_str = (parsed.get("date") or "").strip() or _format_internal_date(internal_date_ms)
+
+                    is_quarantine_threat = (
+                        target_label in ("INBOX", "SPAM")
+                        and msg_id not in restored_ids
+                        and (verdict == "phishing" or (verdict == "suspicious" and confidence >= 0.70))
                     )
-                    result = await analyze_email(scan_payload)
-                    verdict = result.verdict
-                    confidence = round(result.confidence, 4)
-                    threat_count = len(result.threats)
-                    urls_extracted = result.urls_extracted
+                    if msg_id in restored_ids:
+                        verdict = "safe"
 
-                    if target_label in ("INBOX", "SPAM") and verdict in ("phishing", "suspicious"):
+                    if target_label in ("INBOX", "SPAM") and msg_id not in restored_ids and verdict in ("phishing", "suspicious"):
                         sync_source = f"gmail-{target_label.lower()}-sync"
-                        for u, score in result.url_scores.items():
+                        for u, score in url_scores_map.items():
                             if score > 0.4:
                                 dom = extract_domain(u)
                                 if dom:
                                     await record_incident(dom, sync_source, user_email=norm_email)
-                        if verdict == "phishing":
+                        if is_quarantine_threat:
                             await record_quarantined_email(
                                 user_email=norm_email,
                                 msg_id=msg_id,
@@ -367,6 +548,9 @@ async def list_inbox(
                                 verdict=verdict,
                                 confidence=confidence,
                                 threat_count=threat_count,
+                                sender_display=parsed["sender_display_name"],
+                                snippet=snippet_clean,
+                                date=date_str,
                             )
                         from main import ws_manager
                         await ws_manager.send_to_user(
@@ -375,42 +559,93 @@ async def list_inbox(
                                 id=f"inbox-{uuid4().hex[:12]}",
                                 url=f"email://{parsed['sender_email']}",
                                 risk_score=confidence,
-                                is_phishing=(verdict == "phishing"),
+                                is_phishing=is_quarantine_threat,
                                 source_ip=sync_source,
                                 peer_node=norm_email,
                             ),
                         )
 
-                labels = raw_msg.get("labelIds", [])
+                    item = {
+                        "msg_id": msg_id,
+                        "thread_id": raw_msg.get("threadId", ""),
+                        "sender_email": parsed["sender_email"],
+                        "sender_display": parsed["sender_display_name"],
+                        "recipient": parsed.get("to", ""),
+                        "subject": parsed["subject"],
+                        "date": date_str,
+                        "internal_date_ms": internal_date_ms,
+                        "snippet": snippet_clean,
+                        "is_unread": "UNREAD" in labels,
+                        "has_attachment": len(parsed["attachment_names"]) > 0,
+                        "attachment_count": len(parsed["attachment_names"]),
+                        "source_label": target_label,
+                        "verdict": verdict,
+                        "confidence": confidence,
+                        "threat_count": threat_count,
+                        "urls_extracted": urls_extracted,
+                        "quarantined": is_quarantine_threat,
+                    }
+                    _INBOX_SCAN_CACHE[(norm_email, msg_id)] = item
+                    while len(_INBOX_SCAN_CACHE) > 600:
+                        oldest_key = next(iter(_INBOX_SCAN_CACHE))
+                        _INBOX_SCAN_CACHE.pop(oldest_key, None)
 
-                item = {
-                    "msg_id": msg_id,
-                    "thread_id": raw_msg.get("threadId", ""),
-                    "sender_email": parsed["sender_email"],
-                    "sender_display": parsed["sender_display_name"],
-                    "recipient": parsed.get("to", ""),
-                    "subject": parsed["subject"],
-                    "date": parsed["date"],
-                    "snippet": _clean_snippet(
-                        parsed.get("body_text", ""),
-                        parsed.get("body_html", "")
-                    ),
-                    "is_unread": "UNREAD" in labels,
-                    "has_attachment": len(parsed["attachment_names"]) > 0,
-                    "attachment_count": len(parsed["attachment_names"]),
-                    "source_label": target_label,
-                    # -- Phishing analysis --
-                    "verdict": verdict,
-                    "confidence": confidence,
-                    "threat_count": threat_count,
-                    "urls_extracted": urls_extracted,
+                    _DETAIL_CACHE[(norm_email, msg_id)] = {
+                        "msg_id": msg_id,
+                        "thread_id": raw_msg.get("threadId", ""),
+                        "sender_email": parsed["sender_email"],
+                        "sender_display": parsed["sender_display_name"],
+                        "subject": parsed["subject"],
+                        "date": date_str,
+                        "message_id_header": parsed["message_id"],
+                        "is_unread": "UNREAD" in labels,
+                        "labels": labels,
+                        "attachment_names": parsed["attachment_names"],
+                        "body_text": parsed["body_text"],
+                        "body_html": parsed["body_html"],
+                        "verdict": verdict,
+                        "confidence": confidence,
+                        "threats": threats_list,
+                        "url_scores": url_scores_map,
+                        "urls_extracted": urls_extracted,
+                        "scanned_at": scanned_at,
+                    }
+                    while len(_DETAIL_CACHE) > 250:
+                        oldest_detail_key = next(iter(_DETAIL_CACHE))
+                        _DETAIL_CACHE.pop(oldest_detail_key, None)
+                except Exception as e:
+                    logger.warning("Skipping msg %s raw parse for %s: %s", msg_id, norm_email, e)
+            elif msg_id in meta_map:
+                m_resp = meta_map[msg_id]
+                hdrs = {
+                    h.get("name", "").lower(): _safe_decode_header(h.get("value", ""))
+                    for h in m_resp.get("payload", {}).get("headers", [])
                 }
-                _INBOX_SCAN_CACHE[(norm_email, msg_id)] = item
-                while len(_INBOX_SCAN_CACHE) > 300:
-                    oldest_key = next(iter(_INBOX_SCAN_CACHE))
-                    _INBOX_SCAN_CACHE.pop(oldest_key, None)
-            except Exception as e:
-                logger.warning("Skipping msg %s for %s -- parse error: %s", msg_id, norm_email, e)
+                from_full = hdrs.get("from", "")
+                internal_date_ms = int(m_resp.get("internalDate") or 0)
+                date_str = hdrs.get("date", "") or _format_internal_date(internal_date_ms)
+                gmail_snippet = html.unescape(m_resp.get("snippet", "") or "").strip()
+                labels = m_resp.get("labelIds", [])
+                _INBOX_SCAN_CACHE[(norm_email, msg_id)] = {
+                    "msg_id": msg_id,
+                    "thread_id": m_resp.get("threadId", ""),
+                    "sender_email": _extract_email_addr(from_full),
+                    "sender_display": _extract_display_name(from_full),
+                    "recipient": hdrs.get("to", ""),
+                    "subject": hdrs.get("subject", ""),
+                    "date": date_str,
+                    "internal_date_ms": internal_date_ms,
+                    "snippet": _clean_snippet(gmail_snippet, ""),
+                    "is_unread": "UNREAD" in labels,
+                    "has_attachment": False,
+                    "attachment_count": 0,
+                    "source_label": target_label,
+                    "verdict": "safe" if target_label == "SENT" else "unknown",
+                    "confidence": 1.0 if target_label == "SENT" else 0.0,
+                    "threat_count": 0,
+                    "urls_extracted": 0,
+                    "quarantined": False,
+                }
 
     results = []
     for meta in messages_meta:
@@ -419,33 +654,38 @@ async def list_inbox(
         if cache_key in _INBOX_SCAN_CACHE:
             cached = dict(_INBOX_SCAN_CACHE[cache_key])
             cached["source_label"] = target_label
+            if msg_id in restored_ids:
+                cached["verdict"] = "safe"
+                cached["quarantined"] = False
+            elif (
+                target_label == "INBOX"
+                and not include_quarantined
+                and (
+                    cached.get("quarantined")
+                    or cached.get("verdict") == "phishing"
+                    or (cached.get("verdict") == "suspicious" and float(cached.get("confidence", 0.0)) >= 0.70)
+                )
+            ):
+                continue
+            cached.pop("quarantined", None)
             results.append(cached)
-        else:
-            results.append({
-                "msg_id": msg_id,
-                "thread_id": meta.get("threadId", ""),
-                "sender_email": "",
-                "sender_display": "",
-                "recipient": "",
-                "subject": "(failed to parse)",
-                "date": "",
-                "snippet": "",
-                "is_unread": False,
-                "has_attachment": False,
-                "attachment_count": 0,
-                "source_label": target_label,
-                "verdict": "unknown",
-                "confidence": 0.0,
-                "threat_count": 0,
-                "urls_extracted": 0,
-            })
 
     if target_label == "INBOX" and page_token is None and _SIMULATED_EMAILS:
-        sim_matches = [
-            {k: v for k, v in m.items() if not k.startswith("_")}
-            for m in _SIMULATED_EMAILS
-            if m.get("_target_email", "").strip().lower() == norm_email
-        ]
+        sim_matches = []
+        for m in _SIMULATED_EMAILS:
+            if m.get("_target_email", "").strip().lower() != norm_email:
+                continue
+            mid = m.get("msg_id", "")
+            is_sim_phishing = (
+                mid not in restored_ids
+                and (
+                    m.get("verdict") == "phishing"
+                    or (m.get("verdict") == "suspicious" and float(m.get("confidence", 0.0)) >= 0.70)
+                )
+            )
+            if not include_quarantined and is_sim_phishing:
+                continue
+            sim_matches.append({k: v for k, v in m.items() if not k.startswith("_")})
         results = sim_matches + results
 
     return {
@@ -533,36 +773,71 @@ async def get_email_detail(
             raise HTTPException(status_code=404, detail=f"Message {msg_id} not found")
         return {k: v for k, v in sim_detail.items() if not k.startswith("_")}
 
-    try:
-        raw_msg = (
-            service.users()
-            .messages()
-            .get(userId="me", id=msg_id, format="raw")
-            .execute()
-        )
-    except HttpError as e:
-        if e.resp is not None and e.resp.status in (401, 403):
-            logger.info("Got %s fetching email %s for %s, refreshing token and retrying...", e.resp.status, msg_id, email)
-            service = await _get_service(email, force_refresh=True)
-            try:
-                raw_msg = (
-                    service.users()
-                    .messages()
-                    .get(userId="me", id=msg_id, format="raw")
-                    .execute()
-                )
-            except HttpError as e2:
-                if e2.resp is not None and e2.resp.status == 404:
-                    raise HTTPException(status_code=404, detail=f"Message {msg_id} not found")
-                raise HTTPException(status_code=502, detail=f"Gmail API error: {e2}")
-        elif e.resp is not None and e.resp.status == 404:
-            raise HTTPException(status_code=404, detail=f"Message {msg_id} not found")
-        else:
-            raise HTTPException(status_code=502, detail=f"Gmail API error: {e}")
+    cached_detail = _DETAIL_CACHE.get((norm_email, msg_id))
+    if cached_detail is not None:
+        return dict(cached_detail)
+
+    async with _get_user_lock(norm_email):
+        cached_detail = _DETAIL_CACHE.get((norm_email, msg_id))
+        if cached_detail is not None:
+            return dict(cached_detail)
+
+        try:
+            raw_msg = await asyncio.to_thread(
+                lambda: service.users()
+                .messages()
+                .get(userId="me", id=msg_id, format="raw")
+                .execute()
+            )
+        except HttpError as e:
+            if _is_rate_limit_error(e):
+                logger.warning("Gmail detail rate limit hit for %s (%s), waiting 2.0s...", norm_email, msg_id)
+                await asyncio.sleep(2.0)
+                try:
+                    raw_msg = await asyncio.to_thread(
+                        lambda: service.users()
+                        .messages()
+                        .get(userId="me", id=msg_id, format="raw")
+                        .execute()
+                    )
+                except HttpError as e_quota:
+                    if _is_rate_limit_error(e_quota):
+                        raise HTTPException(
+                            status_code=429,
+                            detail="Gmail rate limit exceeded. Please wait a moment.",
+                        )
+                    raise HTTPException(status_code=502, detail=f"Gmail API error: {e_quota}")
+            elif e.resp is not None and e.resp.status in (401, 403):
+                logger.info("Got %s fetching email %s for %s, refreshing token and retrying...", e.resp.status, msg_id, email)
+                service = await _get_service(email, force_refresh=True)
+                try:
+                    raw_msg = await asyncio.to_thread(
+                        lambda: service.users()
+                        .messages()
+                        .get(userId="me", id=msg_id, format="raw")
+                        .execute()
+                    )
+                except HttpError as e2:
+                    if e2.resp is not None and e2.resp.status == 404:
+                        raise HTTPException(status_code=404, detail=f"Message {msg_id} not found")
+                    if e2.resp is not None and e2.resp.status == 401:
+                        raise HTTPException(status_code=401, detail="reauth_required")
+                    if _is_rate_limit_error(e2):
+                        raise HTTPException(
+                            status_code=429,
+                            detail="Gmail rate limit exceeded. Please wait a moment.",
+                        )
+                    raise HTTPException(status_code=502, detail=f"Gmail API error: {e2}")
+            elif e.resp is not None and e.resp.status == 404:
+                raise HTTPException(status_code=404, detail=f"Message {msg_id} not found")
+            else:
+                raise HTTPException(status_code=502, detail=f"Gmail API error: {e}")
 
     raw_bytes = base64.urlsafe_b64decode(raw_msg["raw"])
     parsed = _parse_mime(raw_bytes)
     labels = raw_msg.get("labelIds", [])
+    internal_date_ms = int(raw_msg.get("internalDate") or 0)
+    date_str = (parsed.get("date") or "").strip() or _format_internal_date(internal_date_ms)
 
     detail_headers = dict(parsed["headers"])
     if "SPAM" in labels:
@@ -581,13 +856,13 @@ async def get_email_detail(
     )
     result = await analyze_email(scan_payload)
 
-    return {
+    detail_obj = {
         "msg_id": msg_id,
         "thread_id": raw_msg.get("threadId", ""),
         "sender_email": parsed["sender_email"],
         "sender_display": parsed["sender_display_name"],
         "subject": parsed["subject"],
-        "date": parsed["date"],
+        "date": date_str,
         "message_id_header": parsed["message_id"],
         "is_unread": "UNREAD" in labels,
         "labels": labels,
@@ -602,6 +877,45 @@ async def get_email_detail(
         "url_scores": result.url_scores,
         "urls_extracted": result.urls_extracted,
         "scanned_at": result.scanned_at.isoformat(),
+    }
+    _DETAIL_CACHE[(norm_email, msg_id)] = detail_obj
+    while len(_DETAIL_CACHE) > 250:
+        oldest_detail_key = next(iter(_DETAIL_CACHE))
+        _DETAIL_CACHE.pop(oldest_detail_key, None)
+    return detail_obj
+
+
+# -- POST /api/v1/inbox/{msg_id}/restore ----------------------------------
+
+@router.post("/inbox/{msg_id}/restore")
+async def restore_email_to_inbox(
+    msg_id: str,
+    email: Optional[str] = Query(None, description="The authenticated Gmail address"),
+):
+    """
+    Restore a quarantined or spam email back to Inbox and prevent automatic re-quarantine.
+    """
+    service = await _get_service(email)
+    norm_email = (email or "").strip().lower()
+
+    await restore_quarantined_email(norm_email, msg_id)
+    _INBOX_SCAN_CACHE.pop((norm_email, msg_id), None)
+    _DETAIL_CACHE.pop((norm_email, msg_id), None)
+
+    if not msg_id.startswith("sim-"):
+        try:
+            service.users().messages().modify(
+                userId="me",
+                id=msg_id,
+                body={"addLabelIds": ["INBOX"], "removeLabelIds": ["SPAM"]},
+            ).execute()
+        except Exception as e:
+            logger.warning("Gmail label modify failed while restoring %s for %s: %s", msg_id, norm_email, e)
+
+    return {
+        "status": "restored",
+        "msg_id": msg_id,
+        "email": norm_email,
     }
 
 
@@ -639,6 +953,8 @@ async def trash_email(
 
     try:
         service.users().messages().trash(userId="me", id=msg_id).execute()
+        _INBOX_SCAN_CACHE.pop((norm_email, msg_id), None)
+        _DETAIL_CACHE.pop((norm_email, msg_id), None)
         await delete_quarantined_email(norm_email, msg_id)
         logger.info("Moved msg %s to Trash for %s", msg_id, norm_email)
     except HttpError as e:
@@ -647,6 +963,8 @@ async def trash_email(
             service = await _get_service(norm_email, force_refresh=True)
             try:
                 service.users().messages().trash(userId="me", id=msg_id).execute()
+                _INBOX_SCAN_CACHE.pop((norm_email, msg_id), None)
+                _DETAIL_CACHE.pop((norm_email, msg_id), None)
                 await delete_quarantined_email(norm_email, msg_id)
                 logger.info("Moved msg %s to Trash for %s on retry", msg_id, norm_email)
             except HttpError as e2:

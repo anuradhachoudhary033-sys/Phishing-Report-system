@@ -58,11 +58,15 @@ async def _ensure_db():
                 user_email TEXT NOT NULL,
                 msg_id TEXT NOT NULL,
                 sender_email TEXT DEFAULT '',
+                sender_display TEXT DEFAULT '',
                 subject TEXT DEFAULT '',
+                snippet TEXT DEFAULT '',
+                date TEXT DEFAULT '',
                 verdict TEXT DEFAULT 'phishing',
                 confidence REAL DEFAULT 0.0,
                 threat_count INTEGER DEFAULT 0,
                 quarantined_at TEXT NOT NULL,
+                restored INTEGER DEFAULT 0,
                 UNIQUE(user_email, msg_id)
             )
         """)
@@ -111,6 +115,19 @@ async def _ensure_db():
             await db.execute(
                 "ALTER TABLE detonation_log ADD COLUMN user_email TEXT NOT NULL DEFAULT ''"
             )
+
+        q_cur = await db.execute("PRAGMA table_info(quarantined_threats)")
+        q_cols = {row[1] for row in await q_cur.fetchall()}
+        for col_name, col_def in (
+            ("sender_display", "TEXT DEFAULT ''"),
+            ("snippet", "TEXT DEFAULT ''"),
+            ("date", "TEXT DEFAULT ''"),
+            ("restored", "INTEGER DEFAULT 0"),
+        ):
+            if col_name not in q_cols:
+                await db.execute(
+                    f"ALTER TABLE quarantined_threats ADD COLUMN {col_name} {col_def}"
+                )
 
         await db.execute(
             "CREATE INDEX IF NOT EXISTS idx_campaign_user_domain ON campaign_tracking(user_email, domain)"
@@ -286,6 +303,9 @@ async def record_quarantined_email(
     verdict: str,
     confidence: float,
     threat_count: int,
+    sender_display: str = "",
+    snippet: str = "",
+    date: str = "",
 ):
     """Persist a quarantined phishing email strictly under user_email."""
     await _ensure_db()
@@ -298,17 +318,33 @@ async def record_quarantined_email(
         await db.execute(
             """
             INSERT INTO quarantined_threats
-            (user_email, msg_id, sender_email, subject, verdict, confidence, threat_count, quarantined_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (user_email, msg_id, sender_email, sender_display, subject, snippet, date, verdict, confidence, threat_count, quarantined_at, restored)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             ON CONFLICT(user_email, msg_id) DO UPDATE SET
-                sender_email = excluded.sender_email,
-                subject = excluded.subject,
+                sender_email = CASE WHEN excluded.sender_email != '' THEN excluded.sender_email ELSE quarantined_threats.sender_email END,
+                sender_display = CASE WHEN excluded.sender_display != '' THEN excluded.sender_display ELSE quarantined_threats.sender_display END,
+                subject = CASE WHEN excluded.subject != '' THEN excluded.subject ELSE quarantined_threats.subject END,
+                snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE quarantined_threats.snippet END,
+                date = CASE WHEN excluded.date != '' THEN excluded.date ELSE quarantined_threats.date END,
                 verdict = excluded.verdict,
                 confidence = excluded.confidence,
                 threat_count = excluded.threat_count,
-                quarantined_at = excluded.quarantined_at
+                quarantined_at = excluded.quarantined_at,
+                restored = quarantined_threats.restored
             """,
-            (norm_user, msg_id, sender_email, subject, verdict, confidence, threat_count, now),
+            (
+                norm_user,
+                msg_id,
+                sender_email,
+                sender_display,
+                subject,
+                snippet,
+                date,
+                verdict,
+                confidence,
+                threat_count,
+                now,
+            ),
         )
         await db.commit()
 
@@ -323,9 +359,11 @@ async def get_quarantined_emails(user_email: str) -> list[dict]:
     async with aiosqlite.connect(str(DB_PATH)) as db:
         cursor = await db.execute(
             """
-            SELECT msg_id, sender_email, subject, verdict, confidence, threat_count, quarantined_at
+            SELECT msg_id, sender_email, COALESCE(sender_display, ''), subject,
+                   COALESCE(date, ''), COALESCE(snippet, ''), verdict, confidence,
+                   threat_count, quarantined_at
             FROM quarantined_threats
-            WHERE LOWER(user_email) = ?
+            WHERE LOWER(user_email) = ? AND COALESCE(restored, 0) = 0
             ORDER BY quarantined_at DESC
             """,
             (norm_user,),
@@ -335,14 +373,59 @@ async def get_quarantined_emails(user_email: str) -> list[dict]:
             {
                 "msg_id": r[0],
                 "sender_email": r[1],
-                "subject": r[2],
-                "verdict": r[3],
-                "confidence": r[4],
-                "threat_count": r[5],
-                "quarantined_at": r[6],
+                "sender_display": r[2],
+                "subject": r[3],
+                "date": r[4] or r[9],
+                "snippet": r[5],
+                "verdict": r[6],
+                "confidence": r[7],
+                "threat_count": r[8],
+                "quarantined_at": r[9],
+                "source_label": "AUTO_BLOCKED",
             }
             for r in rows
         ]
+
+
+async def restore_quarantined_email(user_email: str, msg_id: str):
+    """Mark a quarantined email as user-restored so sync keeps it in Inbox."""
+    await _ensure_db()
+    norm_user = user_email.strip().lower()
+    if not norm_user or not msg_id:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+
+    async with aiosqlite.connect(str(DB_PATH)) as db:
+        await db.execute(
+            """
+            INSERT INTO quarantined_threats
+            (user_email, msg_id, sender_email, sender_display, subject, snippet, date, verdict, confidence, threat_count, quarantined_at, restored)
+            VALUES (?, ?, '', '', '', '', '', 'safe', 0.0, 0, ?, 1)
+            ON CONFLICT(user_email, msg_id) DO UPDATE SET
+                restored = 1
+            """,
+            (norm_user, msg_id, now),
+        )
+        await db.commit()
+
+
+async def get_restored_msg_ids(user_email: str) -> set[str]:
+    """Return message IDs explicitly restored to Inbox by user_email."""
+    await _ensure_db()
+    norm_user = user_email.strip().lower()
+    if not norm_user:
+        return set()
+
+    async with aiosqlite.connect(str(DB_PATH)) as db:
+        cursor = await db.execute(
+            """
+            SELECT msg_id FROM quarantined_threats
+            WHERE LOWER(user_email) = ? AND COALESCE(restored, 0) = 1
+            """,
+            (norm_user,),
+        )
+        rows = await cursor.fetchall()
+        return {r[0] for r in rows if r[0]}
 
 
 async def delete_quarantined_email(user_email: str, msg_id: str):
