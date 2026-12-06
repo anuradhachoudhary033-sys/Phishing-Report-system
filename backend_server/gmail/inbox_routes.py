@@ -30,6 +30,7 @@ from email.message import EmailMessage
 from datetime import datetime, timezone
 from typing import Optional
 import re
+import time
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
@@ -315,15 +316,61 @@ def _get_user_lock(norm_email: str) -> asyncio.Lock:
     return lock
 
 
-def _is_rate_limit_error(err: HttpError) -> bool:
+def _is_rate_limit_error(err: Exception) -> bool:
     msg = str(err).lower()
-    status = err.resp.status if err.resp is not None else 0
+    resp = getattr(err, "resp", None)
+    status = getattr(resp, "status", 0) if resp is not None else 0
     return (
         status == 429
+        or "429" in msg
         or "ratelimitexceeded" in msg
         or "userratelimitexceeded" in msg
         or "quota" in msg
     )
+
+
+_FOLDER_LIST_CACHE: dict[tuple[str, str, Optional[str], int, bool], tuple[float, dict]] = {}
+_USER_RATE_LIMIT_UNTIL: dict[str, float] = {}
+_FOLDER_CACHE_TTL_SECONDS = 45.0
+
+
+def _invalidate_user_folder_cache(norm_email: str):
+    keys = [k for k in _FOLDER_LIST_CACHE if k[0] == norm_email]
+    for k in keys:
+        _FOLDER_LIST_CACHE.pop(k, None)
+
+
+def _find_cached_folder_fallback(
+    norm_email: str,
+    target_label: str,
+    page_token: Optional[str],
+    include_quarantined: bool,
+) -> Optional[dict]:
+    for (em, lbl, ptok, _, inc_q), (_, payload) in _FOLDER_LIST_CACHE.items():
+        if em == norm_email and lbl == target_label and ptok == page_token and inc_q == include_quarantined:
+            out = dict(payload)
+            out["rate_limited"] = True
+            return out
+
+    if page_token is None:
+        items = []
+        for (em, _), item in reversed(list(_INBOX_SCAN_CACHE.items())):
+            if em != norm_email or item.get("source_label") != target_label:
+                continue
+            if target_label == "INBOX" and not include_quarantined and item.get("quarantined"):
+                continue
+            copy_item = dict(item)
+            copy_item.pop("quarantined", None)
+            items.append(copy_item)
+        if items:
+            return {
+                "email": norm_email,
+                "messages": items,
+                "next_page_token": None,
+                "count": len(items),
+                "rate_limited": True,
+            }
+    return None
 
 
 # In-memory simulated email stores (populated via /api/v1/simulate/email)
@@ -348,6 +395,22 @@ async def list_inbox(
     restored_ids = await get_restored_msg_ids(norm_email)
 
     target_label = label.strip().upper()
+    folder_cache_key = (norm_email, target_label, page_token, max_results, include_quarantined)
+
+    now_mono = time.monotonic()
+    cached_entry = _FOLDER_LIST_CACHE.get(folder_cache_key)
+    if cached_entry is not None and (now_mono - cached_entry[0]) < _FOLDER_CACHE_TTL_SECONDS:
+        return dict(cached_entry[1])
+
+    if now_mono < _USER_RATE_LIMIT_UNTIL.get(norm_email, 0.0):
+        fallback = _find_cached_folder_fallback(norm_email, target_label, page_token, include_quarantined)
+        if fallback is not None:
+            return fallback
+        raise HTTPException(
+            status_code=429,
+            detail="Gmail rate limit exceeded. Please wait a moment.",
+        )
+
     list_kwargs: dict = {
         "userId": "me",
         "labelIds": [target_label],
@@ -357,6 +420,20 @@ async def list_inbox(
         list_kwargs["pageToken"] = page_token
 
     async with _get_user_lock(norm_email):
+        now_mono = time.monotonic()
+        cached_entry = _FOLDER_LIST_CACHE.get(folder_cache_key)
+        if cached_entry is not None and (now_mono - cached_entry[0]) < _FOLDER_CACHE_TTL_SECONDS:
+            return dict(cached_entry[1])
+
+        if now_mono < _USER_RATE_LIMIT_UNTIL.get(norm_email, 0.0):
+            fallback = _find_cached_folder_fallback(norm_email, target_label, page_token, include_quarantined)
+            if fallback is not None:
+                return fallback
+            raise HTTPException(
+                status_code=429,
+                detail="Gmail rate limit exceeded. Please wait a moment.",
+            )
+
         list_resp = None
         backoff_delays = [2.5, 5.0]
         for attempt in range(3):
@@ -375,7 +452,11 @@ async def list_inbox(
                         )
                         await asyncio.sleep(wait_s)
                         continue
+                    _USER_RATE_LIMIT_UNTIL[norm_email] = time.monotonic() + 25.0
                     logger.error("Gmail list rate limit persisted for %s (%s): %s", norm_email, target_label, e)
+                    fallback = _find_cached_folder_fallback(norm_email, target_label, page_token, include_quarantined)
+                    if fallback is not None:
+                        return fallback
                     raise HTTPException(
                         status_code=429,
                         detail="Gmail rate limit exceeded. Please wait a moment.",
@@ -393,6 +474,10 @@ async def list_inbox(
                         if e2.resp is not None and e2.resp.status == 401:
                             raise HTTPException(status_code=401, detail="reauth_required")
                         if _is_rate_limit_error(e2):
+                            _USER_RATE_LIMIT_UNTIL[norm_email] = time.monotonic() + 25.0
+                            fallback = _find_cached_folder_fallback(norm_email, target_label, page_token, include_quarantined)
+                            if fallback is not None:
+                                return fallback
                             raise HTTPException(
                                 status_code=429,
                                 detail="Gmail rate limit exceeded. Please wait a moment.",
@@ -410,17 +495,23 @@ async def list_inbox(
         if needed_meta:
             raw_map: dict[str, dict] = {}
             failed_ids: list[str] = []
+            rate_limited_batch = False
 
             def _batch_cb(req_id, resp, ex):
+                nonlocal rate_limited_batch
                 if ex:
                     logger.warning("Batch get failed for %s: %s", req_id, ex)
+                    if _is_rate_limit_error(ex):
+                        rate_limited_batch = True
                     failed_ids.append(req_id)
                 elif resp:
                     raw_map[req_id] = resp
 
             loop = asyncio.get_running_loop()
-            chunk_size = 8
+            chunk_size = 5
             for i in range(0, len(needed_meta), chunk_size):
+                if rate_limited_batch:
+                    break
                 chunk = needed_meta[i : i + chunk_size]
                 batch = service.new_batch_http_request(callback=_batch_cb)
                 for m in chunk:
@@ -429,15 +520,20 @@ async def list_inbox(
                         request_id=m["id"],
                     )
                 await loop.run_in_executor(None, batch.execute)
-                if i + chunk_size < len(needed_meta):
-                    await asyncio.sleep(0.35)
+                if i + chunk_size < len(needed_meta) and not rate_limited_batch:
+                    await asyncio.sleep(0.5)
 
-            if failed_ids:
+            if rate_limited_batch:
+                _USER_RATE_LIMIT_UNTIL[norm_email] = time.monotonic() + 25.0
+                logger.warning("Rate limit detected in batch fetch for %s; pausing 25s", norm_email)
+            elif failed_ids:
                 retry_ids = list(dict.fromkeys(failed_ids))
                 failed_ids.clear()
-                await asyncio.sleep(2.0)
-                retry_chunk_size = 5
+                await asyncio.sleep(2.5)
+                retry_chunk_size = 4
                 for i in range(0, len(retry_ids), retry_chunk_size):
+                    if rate_limited_batch:
+                        break
                     chunk = retry_ids[i : i + retry_chunk_size]
                     batch = service.new_batch_http_request(callback=_batch_cb)
                     for mid in chunk:
@@ -446,19 +542,21 @@ async def list_inbox(
                             request_id=mid,
                         )
                     await loop.run_in_executor(None, batch.execute)
-                    if i + retry_chunk_size < len(retry_ids):
-                        await asyncio.sleep(0.4)
+                    if i + retry_chunk_size < len(retry_ids) and not rate_limited_batch:
+                        await asyncio.sleep(0.5)
+                if rate_limited_batch:
+                    _USER_RATE_LIMIT_UNTIL[norm_email] = time.monotonic() + 25.0
 
             still_missing = [m for m in needed_meta if m["id"] not in raw_map]
             meta_map: dict[str, dict] = {}
-            if still_missing:
+            if still_missing and not rate_limited_batch:
                 def _meta_cb(req_id, resp, ex):
                     if ex:
                         logger.warning("Metadata fallback get failed for %s: %s", req_id, ex)
                     elif resp:
                         meta_map[req_id] = resp
 
-                meta_chunk_size = 5
+                meta_chunk_size = 4
                 for i in range(0, len(still_missing), meta_chunk_size):
                     chunk = still_missing[i : i + meta_chunk_size]
                     batch = service.new_batch_http_request(callback=_meta_cb)
@@ -474,7 +572,7 @@ async def list_inbox(
                         )
                     await loop.run_in_executor(None, batch.execute)
                     if i + meta_chunk_size < len(still_missing):
-                        await asyncio.sleep(0.35)
+                        await asyncio.sleep(0.5)
 
         for m in needed_meta:
             msg_id = m["id"]
@@ -688,12 +786,18 @@ async def list_inbox(
             sim_matches.append({k: v for k, v in m.items() if not k.startswith("_")})
         results = sim_matches + results
 
-    return {
+    response_payload = {
         "email": norm_email,
         "messages": results,
         "next_page_token": next_page,
         "count": len(results),
     }
+    _FOLDER_LIST_CACHE[folder_cache_key] = (time.monotonic(), dict(response_payload))
+    while len(_FOLDER_LIST_CACHE) > 120:
+        oldest_folder_key = next(iter(_FOLDER_LIST_CACHE))
+        _FOLDER_LIST_CACHE.pop(oldest_folder_key, None)
+
+    return response_payload
 
 
 # -- GET /api/v1/sent ----------------------------------------------------
@@ -901,6 +1005,7 @@ async def restore_email_to_inbox(
     await restore_quarantined_email(norm_email, msg_id)
     _INBOX_SCAN_CACHE.pop((norm_email, msg_id), None)
     _DETAIL_CACHE.pop((norm_email, msg_id), None)
+    _invalidate_user_folder_cache(norm_email)
 
     if not msg_id.startswith("sim-"):
         try:
@@ -943,6 +1048,7 @@ async def trash_email(
             m for m in _SIMULATED_EMAILS
             if not (m.get("msg_id") == msg_id and str(m.get("_target_email", "")).strip().lower() == norm_email)
         ]
+        _invalidate_user_folder_cache(norm_email)
         await delete_quarantined_email(norm_email, msg_id)
         return {
             "status": "trashed",
@@ -955,6 +1061,7 @@ async def trash_email(
         service.users().messages().trash(userId="me", id=msg_id).execute()
         _INBOX_SCAN_CACHE.pop((norm_email, msg_id), None)
         _DETAIL_CACHE.pop((norm_email, msg_id), None)
+        _invalidate_user_folder_cache(norm_email)
         await delete_quarantined_email(norm_email, msg_id)
         logger.info("Moved msg %s to Trash for %s", msg_id, norm_email)
     except HttpError as e:
@@ -965,6 +1072,7 @@ async def trash_email(
                 service.users().messages().trash(userId="me", id=msg_id).execute()
                 _INBOX_SCAN_CACHE.pop((norm_email, msg_id), None)
                 _DETAIL_CACHE.pop((norm_email, msg_id), None)
+                _invalidate_user_folder_cache(norm_email)
                 await delete_quarantined_email(norm_email, msg_id)
                 logger.info("Moved msg %s to Trash for %s on retry", msg_id, norm_email)
             except HttpError as e2:
@@ -1146,6 +1254,7 @@ async def send_email(payload: SendEmailPayload):
                     detail=_clean_httperror_detail(e),
                 )
 
+    _invalidate_user_folder_cache(payload.email.strip().lower())
     logger.info(
         "Sent msg %s from %s to %d recipient(s)",
         sent.get("id"), payload.email, len(to) + len(cc) + len(bcc),
