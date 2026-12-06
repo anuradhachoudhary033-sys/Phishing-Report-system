@@ -26,7 +26,13 @@ from email.utils import parseaddr
 from urllib.parse import urlparse
 
 from models import EmailScanPayload, EmailThreat, EmailScanResult
-from models.feature_extractor import extract_domain, registrable_domain, _check_typosquat
+from models.feature_extractor import (
+    extract_domain,
+    registrable_domain,
+    _check_typosquat,
+    is_shortener_url,
+    is_abused_host_url,
+)
 from models.triage_scorer import score_url
 from models import TriagePayload
 from config import BRAND_DOMAINS, BLOCK_THRESHOLD
@@ -43,6 +49,49 @@ _URGENCY_PHRASES = (
     "your account has been suspended", "failure to verify", "within 24 hours",
     "reset your password immediately", "login attempt was blocked",
 )
+
+# ── Adult / dating / crypto / giveaway spam lures ────────────────────────
+_SCAM_LURE_PHRASES = (
+    "free fuck", "horny", "for just sex", "reply for sex", "no credit card",
+    "no bullshit", "free signup", "free registration", "get instant access",
+    "join now", "craigslist girls", "private profile", "hook up", "hookup",
+    "meet someone interesting", "discover new people", "waiting to chat with you",
+    "explore profiles", "affairlocals", "bedpartner", "localgirls", "onenight",
+    "localsingles", "localsingless", "fuckmom", "claim your reward",
+    "guaranteed return", "free crypto", "urgent kyc", "meet new people and start",
+    "take a look at who's joining", "ready to meet someone",
+)
+
+_CAMPAIGN_TAG_RE = re.compile(r"\(#[A-Z0-9]{5,8}\)")
+_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_NUMERIC_INSTITUTION_RE = re.compile(
+    r"^\d{5,}@.*\.(edu|gov|ac)(\.[a-z]{2})?$",
+    re.IGNORECASE,
+)
+_EMAIL_MENTION_RE = re.compile(
+    r"\b[a-z0-9._%+-]+@([a-z0-9.-]+\.[a-z]{2,24})\b",
+    re.IGNORECASE,
+)
+
+# ── Abused Google user-content & relay domains ───────────────────────────
+_USER_CONTENT_HOSTS = frozenset({
+    "sites.google.com", "groups.google.com", "docs.google.com",
+    "drive.google.com", "forms.gle", "storage.googleapis.com",
+    "firebasestorage.googleapis.com",
+})
+
+_RELAY_SENDERS = frozenset({
+    "noreply-analytics@google.com",
+    "noreply@groups.google.com",
+    "calendar-notification@google.com",
+    "drive-shares-dm-noreply@google.com",
+    "comments-noreply@docs.google.com",
+    "notify@google.com",
+})
+
+_CONSUMER_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "google.com",
+})
 
 # ── Suspicious attachment extensions ─────────────────────────────────────
 _DANGEROUS_EXTENSIONS = frozenset({
@@ -137,8 +186,52 @@ def _sender_authentication(payload: EmailScanPayload) -> tuple[bool, list[EmailT
 
 # ── Individual analyzers ─────────────────────────────────────────────────
 
-def _analyze_sender(payload: EmailScanPayload, authenticated: bool) -> list[EmailThreat]:
-    """Check sender address for spoofing indicators."""
+def _analyze_relay_abuse(
+    payload: EmailScanPayload,
+    urls: list[str],
+) -> tuple[bool, list[EmailThreat]]:
+    """
+    Detect attackers abusing trusted notification relays (Google Analytics,
+    Google Groups, Drive/Calendar shares) to sneak spam/phishing past DMARC.
+    """
+    sender = payload.sender_email.lower().strip()
+    is_known_relay = sender in _RELAY_SENDERS or sender.endswith("@groups.google.com") or sender.endswith("@docs.google.com")
+    if not is_known_relay:
+        return False, []
+
+    combined = f"{payload.subject}\n{payload.body_text}\n{payload.body_html}"
+    external_mentions = []
+    for m in _EMAIL_MENTION_RE.finditer(combined):
+        dom = registrable_domain(m.group(1))
+        if dom and dom not in _CONSUMER_MAIL_DOMAINS:
+            external_mentions.append(m.group(0))
+
+    external_or_ugc_links = []
+    for u in urls:
+        host = extract_domain(u)
+        reg = registrable_domain(host) if host else ""
+        if is_shortener_url(u) or is_abused_host_url(u):
+            external_or_ugc_links.append(u)
+        elif reg and reg != "google.com" and reg not in _BENIGN_INFRA:
+            external_or_ugc_links.append(u)
+
+    if external_mentions or external_or_ugc_links:
+        indicator = external_mentions[0] if external_mentions else external_or_ugc_links[0]
+        return True, [EmailThreat(
+            type="service_relay_abuse",
+            severity="high",
+            detail=f"Trusted relay '{sender}' abused to deliver external/attacker content ({indicator})",
+            indicator=indicator,
+        )]
+    return False, []
+
+
+def _analyze_sender(
+    payload: EmailScanPayload,
+    authenticated: bool,
+    urls: list[str],
+) -> list[EmailThreat]:
+    """Check sender address for spoofing or compromised-account indicators."""
     threats = []
     sender = payload.sender_email.lower()
     display_name = payload.sender_display_name.lower()
@@ -157,6 +250,33 @@ def _analyze_sender(payload: EmailScanPayload, authenticated: bool) -> list[Emai
                        f"(similarity: {typo_score:.0%})",
                 indicator=sender,
             ))
+
+    # Compromised institutional / student accounts, emoji-stuffed personas, or blank-subject link drops
+    emoji_count = len(_EMOJI_RE.findall(payload.sender_display_name))
+    is_numeric_edu = bool(_NUMERIC_INSTITUTION_RE.match(sender))
+    is_edu_or_gov = any(
+        sender_domain.endswith(sfx) or f".{sfx.lstrip('.')}." in sender_domain
+        for sfx in (".edu", ".gov", ".ac")
+    )
+    is_blank_subject_link_drop = (
+        not payload.subject.strip()
+        and len(urls) >= 1
+        and (not authenticated or is_edu_or_gov)
+    )
+    if emoji_count >= 2 or is_numeric_edu or is_blank_subject_link_drop:
+        reasons = []
+        if emoji_count >= 2:
+            reasons.append("emoji-stuffed display persona")
+        if is_numeric_edu:
+            reasons.append("numeric institutional/student account")
+        if is_blank_subject_link_drop:
+            reasons.append("blank-subject link drop")
+        threats.append(EmailThreat(
+            type="deceptive_or_compromised_sender",
+            severity="high",
+            detail=f"Sender exhibits compromised/spammer signals: {', '.join(reasons)}",
+            indicator=f"{payload.sender_display_name} <{sender}>".strip(),
+        ))
 
     # Display name claims a brand the sending domain doesn't belong to.
     # Skipped for authenticated senders: "Amazon <store-news@amazon.in>" etc.
@@ -188,6 +308,33 @@ def _analyze_sender(payload: EmailScanPayload, authenticated: bool) -> list[Emai
                 ))
 
     return threats
+
+
+def _analyze_scam_and_spam_lures(payload: EmailScanPayload, urls: list[str]) -> list[EmailThreat]:
+    """Detect adult, dating, hookup, crypto, and giveaway scam lures."""
+    html_text = re.sub(r"<[^>]+>", " ", payload.body_html or "")
+    visible_text = f"{payload.subject} {payload.body_text} {html_text}"
+    searchable = f"{visible_text} {' '.join(urls)}".lower()
+
+    matched = [p for p in _SCAM_LURE_PHRASES if p in searchable]
+    if _CAMPAIGN_TAG_RE.search(visible_text):
+        matched.append("campaign_tag")
+
+    if len(matched) >= 2:
+        return [EmailThreat(
+            type="spam_scam_lure",
+            severity="high",
+            detail=f"Scam/adult lure indicators detected: {', '.join(matched[:5])}",
+            indicator=matched[0],
+        )]
+    if len(matched) == 1:
+        return [EmailThreat(
+            type="spam_scam_lure",
+            severity="medium",
+            detail=f"Suspicious lure phrase detected: {matched[0]}",
+            indicator=matched[0],
+        )]
+    return []
 
 
 def _analyze_content(payload: EmailScanPayload) -> list[EmailThreat]:
@@ -304,9 +451,15 @@ async def analyze_email(payload: EmailScanPayload) -> EmailScanResult:
     7. Compute overall verdict
     """
     threats: list[EmailThreat] = []
+    urls = extract_urls_from_email(payload)
 
     authenticated, auth_threats = _sender_authentication(payload)
     threats.extend(auth_threats)
+
+    relay_abused, relay_threats = _analyze_relay_abuse(payload, urls)
+    if relay_abused:
+        authenticated = False
+        threats.extend(relay_threats)
 
     sender_reg = (
         registrable_domain(payload.sender_email.split("@")[-1])
@@ -316,13 +469,27 @@ async def analyze_email(payload: EmailScanPayload) -> EmailScanResult:
     if authenticated and sender_reg:
         trusted_regs.add(sender_reg)
 
-    threats.extend(_analyze_sender(payload, authenticated))
+    threats.extend(_analyze_sender(payload, authenticated, urls))
     threats.extend(_analyze_content(payload))
+    threats.extend(_analyze_scam_and_spam_lures(payload, urls))
     threats.extend(_analyze_links(payload, trusted_regs))
     threats.extend(_analyze_attachments(payload))
 
+    # Flag cloaked URL shorteners and abused free hosting / UGC links
+    cloaked_urls = [
+        u for u in urls
+        if (is_shortener_url(u) or is_abused_host_url(u))
+        and not (authenticated and sender_reg == "linkedin.com" and registrable_domain(extract_domain(u)) == "lnkd.in")
+    ]
+    if cloaked_urls:
+        threats.append(EmailThreat(
+            type="cloaked_or_abused_url",
+            severity="high",
+            detail=f"{len(cloaked_urls)} URL(s) use a link shortener or abused free-hosting domain",
+            indicator=cloaked_urls[0],
+        ))
+
     # Score third-party URLs (deduplicated by destination, query stripped)
-    urls = extract_urls_from_email(payload)
     url_scores: dict[str, float] = {}
     max_url_score = 0.0
     malicious: list[tuple[str, float]] = []
@@ -330,8 +497,10 @@ async def analyze_email(payload: EmailScanPayload) -> EmailScanResult:
 
     for url in urls:
         dest = _strip_query(url)
-        host_reg = registrable_domain(extract_domain(dest))
-        if not host_reg or host_reg in trusted_regs or dest in seen_destinations:
+        host = extract_domain(dest)
+        host_reg = registrable_domain(host)
+        is_ugc_or_abused = host in _USER_CONTENT_HOSTS or is_abused_host_url(dest) or is_shortener_url(dest)
+        if not host_reg or (host_reg in trusted_regs and not is_ugc_or_abused) or dest in seen_destinations:
             continue
         seen_destinations.add(dest)
         if len(seen_destinations) > 20:  # Cap to prevent abuse
@@ -365,13 +534,16 @@ async def analyze_email(payload: EmailScanPayload) -> EmailScanResult:
     high_count = len(high)
     medium_count = sum(1 for t in threats if t.severity == "medium")
     high_types = {t.type for t in high}
+    in_spam_folder = str(payload.headers.get("x-soar-folder", "")).upper() == "SPAM"
 
     if authenticated:
         # The sender is verified.  Only attacker-controlled lookalike domains,
-        # weaponised attachments, or a pile-up of independent signals qualify.
+        # weaponised attachments, compromised-account + cloaked-link drops, or a
+        # pile-up of independent signals qualify.
         is_phishing = (
             "sender_spoofing" in high_types
             or "dangerous_attachment" in high_types
+            or ("deceptive_or_compromised_sender" in high_types and high_count >= 2)
             or high_count >= 3
         )
     else:
@@ -379,10 +551,21 @@ async def analyze_email(payload: EmailScanPayload) -> EmailScanResult:
 
     if is_phishing:
         verdict = "phishing"
-        confidence = min(0.97, 0.55 + high_count * 0.12 + max_url_score * 0.2)
+        confidence = min(0.99, 0.80 + high_count * 0.06 + max_url_score * 0.12)
     elif high_count >= 1 or medium_count >= 2 or (not authenticated and max_url_score >= BLOCK_THRESHOLD):
         verdict = "suspicious"
         confidence = min(0.69, 0.3 + high_count * 0.12 + medium_count * 0.08 + max_url_score * 0.15)
+    elif in_spam_folder:
+        if not threats:
+            threats.append(EmailThreat(
+                type="unsolicited_spam",
+                severity="medium",
+                detail="Classified into Gmail SPAM folder by upstream mail filters",
+                indicator=payload.sender_email,
+            ))
+            medium_count += 1
+        verdict = "suspicious"
+        confidence = max(0.58, min(0.69, 0.58 + medium_count * 0.05 + max_url_score * 0.15))
     else:
         verdict = "safe"
         confidence = max(0.5, 0.95 - medium_count * 0.1 - max_url_score * 0.3)

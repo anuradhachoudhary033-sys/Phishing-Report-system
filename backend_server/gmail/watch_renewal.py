@@ -47,7 +47,7 @@ async def renew_all_watches() -> dict:
 
             service = build("gmail", "v1", credentials=creds)
             watch_body = {
-                "labelIds": ["INBOX"],
+                "labelIds": ["INBOX", "SPAM"],
                 "topicName": GMAIL_PUBSUB_TOPIC,
                 "labelFilterBehavior": "INCLUDE",
             }

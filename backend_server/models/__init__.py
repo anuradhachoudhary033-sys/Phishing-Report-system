@@ -21,6 +21,7 @@ class TriagePayload(BaseModel):
     client_score: float = 0.0
     source_ip: str = "0.0.0.0"
     peer_node: str = "unknown"
+    user_email: str = ""
 
 
 class URLFeatures(BaseModel):
@@ -55,6 +56,7 @@ class DetonationRequest(BaseModel):
     triage_score: float
     source_ip: str = "0.0.0.0"
     peer_node: str = "unknown"
+    user_email: str = ""
 
 
 class DetonationResult(BaseModel):
@@ -134,6 +136,7 @@ class EmailScanPayload(BaseModel):
     headers: dict = Field(default_factory=dict)
     attachment_names: list[str] = Field(default_factory=list)
     message_id: str = ""
+    user_email: str = ""
 
 
 class EmailThreat(BaseModel):

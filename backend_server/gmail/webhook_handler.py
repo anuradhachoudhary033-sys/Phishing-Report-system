@@ -26,7 +26,7 @@ from gmail.user_store import (
 from models import EmailScanPayload, PhishingEvent, TriagePayload
 from models.email_analyzer import analyze_email, extract_urls_from_email
 from models.feature_extractor import extract_domain
-from campaign_db import record_incident
+from campaign_db import record_incident, record_quarantined_email
 
 """
 SOAR Backend — Gmail Pub/Sub Webhook & Email Processor
@@ -157,7 +157,6 @@ async def _process_mailbox_changes_inner(email_address: str, new_history_id: str
                 userId="me",
                 startHistoryId=start_history_id,
                 historyTypes=["messageAdded"],
-                labelId="INBOX",
             )
             .execute()
         )
@@ -217,6 +216,10 @@ async def _process_single_message(service, email_address: str, msg_id: str):
         .get(userId="me", id=msg_id, format="raw")
         .execute()
     )
+    label_ids = raw_msg.get("labelIds", [])
+    if "SENT" in label_ids or "DRAFT" in label_ids:
+        logger.debug("Skipping outbound/draft msg %s (labels=%s)", msg_id, label_ids)
+        return
     raw_bytes = base64.urlsafe_b64decode(raw_msg["raw"])
 
     # Parse RFC 5322 into a structured EmailMessage
@@ -272,6 +275,8 @@ async def _process_single_message(service, email_address: str, msg_id: str):
     auth_results = parsed.get_all("Authentication-Results") or []
     if auth_results:
         headers["authentication-results"] = " ; ".join(str(h) for h in auth_results)
+    if "SPAM" in label_ids:
+        headers["x-soar-folder"] = "SPAM"
 
     # Construct the EmailScanPayload and run through existing pipeline
     scan_payload = EmailScanPayload(
@@ -297,29 +302,40 @@ async def _process_single_message(service, email_address: str, msg_id: str):
         len(result.threats), result.urls_extracted,
     )
 
-    # Record incidents for malicious domains found in the email
+    # Record incidents & quarantine strictly under email_address
+    norm_user = email_address.strip().lower()
     if result.verdict in ("phishing", "suspicious"):
         for url, score in result.url_scores.items():
             if score > 0.4:
                 domain = extract_domain(url)
                 if domain:
-                    await record_incident(domain, "gmail-webhook")
+                    await record_incident(domain, "gmail-webhook", user_email=norm_user)
 
-    # Broadcast live alert to ALL connected Flutter WebSocket clients
-    # (all verdicts shown — phishing/suspicious/safe — so the feed is always live)
-    from main import manager
+    if result.verdict == "phishing":
+        await record_quarantined_email(
+            user_email=norm_user,
+            msg_id=msg_id,
+            sender_email=sender_email,
+            subject=subject,
+            verdict=result.verdict,
+            confidence=round(result.confidence, 4),
+            threat_count=len(result.threats),
+        )
+
+    # Route live alert strictly to WebSocket clients registered for this user_email
+    from main import ws_manager
     event = PhishingEvent(
         id=f"gmail-{uuid4().hex[:12]}",
         url=f"email://{sender_email}",
         risk_score=result.confidence,
         is_phishing=result.verdict == "phishing",
         source_ip="gmail-webhook",
-        peer_node=email_address,
+        peer_node=norm_user,
     )
-    await manager.broadcast(event)
+    await ws_manager.send_to_user(norm_user, event)
     logger.info(
-        "📡 Broadcast to WebSocket clients: verdict=%s confidence=%.2f from=%s",
-        result.verdict, result.confidence, sender_email
+        "📡 Routed to WebSocket clients for %s: verdict=%s confidence=%.2f from=%s",
+        norm_user, result.verdict, result.confidence, sender_email
     )
 
 

@@ -43,6 +43,7 @@ def generate_certin_json(
     incident_count: int,
     detonation_results: list[DetonationResult],
     mitre_techniques: list[MITRETechnique],
+    user_email: str = "",
 ) -> dict[str, Any]:
     """
     Build a CERT-In compliant JSON incident report.
@@ -83,6 +84,7 @@ def generate_certin_json(
             "cert_in_ref_no": _generate_ref_no(),
             "generated_at": now.isoformat(),
             "reporting_entity": "SOAR Phishing Pipeline v1.0",
+            "user_email": user_email.strip().lower(),
             "priority": "HIGH" if incident_count > 50 else "MEDIUM",
         },
 
@@ -168,6 +170,7 @@ def create_intel_report(
     incident_count: int,
     detonation_results: list[DetonationResult],
     mitre_techniques: list[MITRETechnique],
+    user_email: str = "",
 ) -> IntelReport:
     """
     Full pipeline: generate CERT-In JSON, save to disk, return metadata.
@@ -178,6 +181,7 @@ def create_intel_report(
         incident_count=incident_count,
         detonation_results=detonation_results,
         mitre_techniques=mitre_techniques,
+        user_email=user_email,
     )
 
     report_id, file_path = save_report(report_data)

@@ -1,28 +1,15 @@
 """
-SOAR Backend — Android Auth Route (serverAuthCode exchange)
+SOAR Backend — Android Auth Route (Multi-User serverAuthCode exchange)
 
-Single endpoint:
-  POST /auth/google  ← receives { "auth_code": "..." } from the Flutter/Android app
-
-Architecture change from browser-flow:
-  The old /login + /oauth2callback flow assumed the user opens a browser on
-  the *server*. That doesn't work when the client is a mobile app. Instead:
-    1. Flutter calls `GoogleSignIn.signIn()` which opens a native Google
-       sign-in sheet on the phone and returns a one-time `serverAuthCode`.
-    2. The app POSTs that code to this endpoint.
-    3. We exchange it for access_token + refresh_token using the Web Client
-       ID's client_secret (redirect_uri="" for mobile-originated codes).
-    4. We immediately register users.watch() and start receiving real-time
-       Pub/Sub pushes for that user's INBOX.
-
-Why gmail.modify?
-  With gmail.modify we can auto-label detected phishing emails (e.g.,
-  apply a "[PHISHING]" label) — gives the user visual feedback even
-  before they open the SOAR app.
+Endpoints:
+  POST /auth/google         <- receives { "auth_code": "..." } from Android client
+  POST /api/v1/auth/google  <- alias
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 
 from fastapi import APIRouter, HTTPException
@@ -35,7 +22,7 @@ from config import (
     GMAIL_SCOPES,
     GMAIL_PUBSUB_TOPIC,
 )
-from gmail.user_store import upsert_user
+from gmail.user_store import get_user, upsert_user
 
 logger = logging.getLogger("soar.gmail.auth")
 
@@ -43,29 +30,32 @@ router = APIRouter(tags=["Gmail Auth"])
 
 
 class AndroidAuthPayload(BaseModel):
-    """Payload sent by the Flutter/Android client after Google Sign-In."""
+    """Payload sent by the Android client after Google Sign-In."""
     auth_code: str
 
 
 @router.post("/auth/google")
+@router.post("/api/v1/auth/google")
 async def authenticate_android_user(payload: AndroidAuthPayload):
     """
-    Exchange a one-time serverAuthCode from the Android/Flutter client
-    for a full OAuth2 credential set, then activate Gmail real-time watch().
-
-    The redirect_uri MUST be "" (empty string) when exchanging an auth code
-    that originated from an Android client's requestServerAuthCode() call.
-    This is a Google-specific requirement — using any other value (even
-    "urn:ietf:wg:oauth:2.0:oob") will fail with an "invalid_grant" error.
+    Exchange a one-time serverAuthCode from the Android client for a full
+    OAuth2 credential set, verify the user's Google email, persist credentials
+    in gmail_users.db, and register Gmail users.watch() for that user.
     """
+    if not payload.auth_code or not payload.auth_code.strip():
+        raise HTTPException(status_code=400, detail="auth_code is required")
+
     try:
-        flow = Flow.from_client_secrets_file(
-            GMAIL_CLIENT_SECRETS_FILE,
-            scopes=GMAIL_SCOPES,
-            redirect_uri="",  # Critical: empty string for mobile auth codes
-        )
-        flow.fetch_token(code=payload.auth_code)
-        creds = flow.credentials
+        def _exchange_code():
+            flow = Flow.from_client_secrets_file(
+                GMAIL_CLIENT_SECRETS_FILE,
+                scopes=GMAIL_SCOPES,
+                redirect_uri="",  # Required empty string for Android serverAuthCode
+            )
+            flow.fetch_token(code=payload.auth_code.strip())
+            return flow.credentials
+
+        creds = await asyncio.to_thread(_exchange_code)
     except Exception as e:
         logger.error("Token exchange failed: %s", e)
         raise HTTPException(
@@ -73,49 +63,77 @@ async def authenticate_android_user(payload: AndroidAuthPayload):
             detail=f"Token exchange failed: {str(e)}",
         )
 
-    # Build the Gmail API client and register Pub/Sub push notifications
     try:
-        service = build("gmail", "v1", credentials=creds)
-        profile = service.users().getProfile(userId="me").execute()
-        email_address = profile["emailAddress"]
+        def _get_profile_and_watch():
+            service = build("gmail", "v1", credentials=creds)
+            profile = service.users().getProfile(userId="me").execute()
+            email_addr = str(profile["emailAddress"]).strip().lower()
+            fallback_history_id = str(profile.get("historyId", "1"))
 
-        watch_body = {
-            "labelIds": ["INBOX"],
-            "topicName": GMAIL_PUBSUB_TOPIC,
-            "labelFilterBehavior": "INCLUDE",
-        }
-        watch_response = service.users().watch(userId="me", body=watch_body).execute()
+            watch_active = False
+            watch_warning = None
+            history_id = fallback_history_id
+            expiration = 0
+            try:
+                watch_body = {
+                    "labelIds": ["INBOX", "SPAM"],
+                    "topicName": GMAIL_PUBSUB_TOPIC,
+                    "labelFilterBehavior": "INCLUDE",
+                }
+                watch_resp = service.users().watch(userId="me", body=watch_body).execute()
+                history_id = str(watch_resp["historyId"])
+                expiration = int(watch_resp["expiration"])
+                watch_active = True
+            except Exception as watch_err:
+                watch_warning = str(watch_err)
+                logger.warning("Gmail watch() skipped/failed for %s: %s", email_addr, watch_err)
+
+            return email_addr, history_id, expiration, watch_active, watch_warning
+
+        email_address, history_id, expiration, watch_active, watch_warning = await asyncio.to_thread(
+            _get_profile_and_watch
+        )
     except Exception as e:
-        logger.error("Gmail watch() setup failed: %s", e)
+        logger.error("Gmail profile verification failed: %s", e)
         raise HTTPException(
             status_code=400,
-            detail=f"Gmail watch setup failed: {str(e)}",
+            detail=f"Gmail profile verification failed: {str(e)}",
         )
 
-    history_id = watch_response["historyId"]
-    expiration = int(watch_response["expiration"])
+    # Preserve prior refresh_token if Google omitted it on a repeat authorization
+    creds_dict = json.loads(creds.to_json())
+    if not creds_dict.get("refresh_token"):
+        existing_user = await get_user(email_address)
+        if existing_user:
+            try:
+                prior = json.loads(existing_user["creds_json"])
+                if prior.get("refresh_token"):
+                    creds_dict["refresh_token"] = prior["refresh_token"]
+            except Exception:
+                pass
 
-    # Persist user credentials + cursor so the webhook handler can use them
     await upsert_user(
         email=email_address,
-        creds_json=creds.to_json(),
+        creds_json=json.dumps(creds_dict),
         history_id=history_id,
         watch_expiry_ms=expiration,
     )
 
     logger.info(
-        "Gmail watch activated for %s  (historyId=%s, expires=%s)",
-        email_address, history_id, expiration,
+        "Authenticated Gmail user %s (watch_active=%s, historyId=%s)",
+        email_address, watch_active, history_id,
     )
 
     return {
-        "status": "watch_activated",
+        "status": "watch_activated" if watch_active else "authenticated",
         "email": email_address,
         "starting_history_id": history_id,
         "watch_expiration_ms": expiration,
+        "watch_active": watch_active,
         "message": (
-            "Real-time Gmail monitoring is now active. "
-            "New emails will be pushed to /webhook/gmail within 1-3 seconds."
+            "Real-time Gmail monitoring is now active."
+            if watch_active
+            else f"Signed in as {email_address}. Pub/Sub watch pending ({watch_warning or 'topic config'})."
         ),
     }
 
@@ -131,16 +149,16 @@ class SeedUserPayload(BaseModel):
 @router.post("/api/v1/auth/seed")
 async def seed_user_endpoint(payload: SeedUserPayload):
     """Seed user credentials into database directly."""
+    norm_email = payload.email.strip().lower()
     await upsert_user(
-        email=payload.email,
+        email=norm_email,
         creds_json=payload.creds_json,
         history_id=payload.last_history_id,
         watch_expiry_ms=payload.watch_expiry_ms,
     )
-    logger.info("Directly seeded user %s via /auth/seed", payload.email)
+    logger.info("Directly seeded user %s via /auth/seed", norm_email)
     return {
         "status": "seeded",
-        "email": payload.email,
+        "email": norm_email,
         "message": "User credentials successfully registered.",
     }
-
